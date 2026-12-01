@@ -113,10 +113,9 @@ def test_case1_double_click_and_simultaneous_two_agent_approve_paid_once() -> No
         close_old_connections()
         barrier.wait()
         try:
-            with patch("refunds.services.execute_payout", side_effect=tracked_execute_payout):
-                _, triggered = approve_refund(
-                    refund_id=refund.pk, agent=agent, dispatch_async=False
-                )
+            _, triggered = approve_refund(
+                refund_id=refund.pk, agent=agent, dispatch_async=False
+            )
             with outcomes_lock:
                 outcomes.append("triggered" if triggered else "noop")
         except ConflictError:
@@ -131,10 +130,11 @@ def test_case1_double_click_and_simultaneous_two_agent_approve_paid_once() -> No
         threading.Thread(target=worker, args=(omar,)),
         threading.Thread(target=worker, args=(omar,)),
     ]
-    for t in threads:
-        t.start()
-    for t in threads:
-        t.join(timeout=15)
+    with patch("refunds.services.execute_payout", side_effect=tracked_execute_payout):
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=15)
 
     refund.refresh_from_db()
     assert outcomes.count("triggered") == 1, f"Expected exactly 1 trigger, got {outcomes}"

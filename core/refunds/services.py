@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import threading
 import time
@@ -11,13 +12,17 @@ from typing import Any, Optional
 
 import httpx
 from django.conf import settings
-from django.db import close_old_connections, transaction
+from django.db import close_old_connections, connection, transaction
 from django.db.models import F
 from django.utils import timezone
 
 from .models import Agent, AuditLog, Order, PayoutAttempt, RefundRequest
 
 logger = logging.getLogger("refunds.services")
+
+# SQLite ignores SELECT ... FOR UPDATE; this process lock only activates on SQLite
+# so PostgreSQL relies purely on native row-level locks + atomic CAS UPDATE.
+_SQLITE_WRITE_LOCK = threading.Lock()
 
 VALID_REASONS = {choice[0] for choice in RefundRequest.REASON_CHOICES}
 VALID_URGENCIES = {choice[0] for choice in RefundRequest.URGENCY_CHOICES}
@@ -393,8 +398,9 @@ def approve_refund(
         (updated_refund, payout_triggered)
     """
     should_dispatch_payout = False
+    db_guard = _SQLITE_WRITE_LOCK if connection.vendor == "sqlite" else contextlib.nullcontext()
 
-    with transaction.atomic():
+    with db_guard, transaction.atomic():
         # Fetch order_id first so we always acquire locks in deterministic order: Order -> RefundRequest
         order_id = (
             RefundRequest.objects.filter(pk=refund_id)
@@ -684,46 +690,52 @@ def execute_payout(
                     data = resp.json()
                     provider_ref = str(data.get("provider_reference") or "")
                     is_replay = bool(data.get("idempotent_replay", False))
-                    PayoutAttempt.objects.create(
-                        refund_request=refund,
-                        attempt_number=attempt_no,
-                        idempotency_key=refund.idempotency_key,
-                        outcome=(
-                            PayoutAttempt.OUTCOME_IDEMPOTENT_REPLAY
-                            if is_replay
-                            else PayoutAttempt.OUTCOME_SUCCESS
-                        ),
-                        http_status=200,
-                        provider_reference=provider_ref,
-                        latency_ms=latency_ms,
+                    db_guard = (
+                        _SQLITE_WRITE_LOCK
+                        if connection.vendor == "sqlite"
+                        else contextlib.nullcontext()
                     )
-                    now = timezone.now()
-                    refund.status = RefundRequest.STATUS_PAID
-                    refund.provider_reference = provider_ref
-                    refund.paid_at = now
-                    refund.last_payout_error = ""
-                    refund.version += 1
-                    refund.save(
-                        update_fields=[
-                            "status",
-                            "provider_reference",
-                            "paid_at",
-                            "last_payout_error",
-                            "version",
-                            "updated_at",
-                        ]
-                    )
-                    AuditLog.objects.create(
-                        refund_request=refund,
-                        actor="core-payout-worker",
-                        action="paid",
-                        details={
-                            "provider_reference": provider_ref,
-                            "idempotency_key": refund.idempotency_key,
-                            "attempt_number": attempt_no,
-                            "idempotent_replay": is_replay,
-                        },
-                    )
+                    with db_guard:
+                        PayoutAttempt.objects.create(
+                            refund_request=refund,
+                            attempt_number=attempt_no,
+                            idempotency_key=refund.idempotency_key,
+                            outcome=(
+                                PayoutAttempt.OUTCOME_IDEMPOTENT_REPLAY
+                                if is_replay
+                                else PayoutAttempt.OUTCOME_SUCCESS
+                            ),
+                            http_status=200,
+                            provider_reference=provider_ref,
+                            latency_ms=latency_ms,
+                        )
+                        now = timezone.now()
+                        refund.status = RefundRequest.STATUS_PAID
+                        refund.provider_reference = provider_ref
+                        refund.paid_at = now
+                        refund.last_payout_error = ""
+                        refund.version += 1
+                        refund.save(
+                            update_fields=[
+                                "status",
+                                "provider_reference",
+                                "paid_at",
+                                "last_payout_error",
+                                "version",
+                                "updated_at",
+                            ]
+                        )
+                        AuditLog.objects.create(
+                            refund_request=refund,
+                            actor="core-payout-worker",
+                            action="paid",
+                            details={
+                                "provider_reference": provider_ref,
+                                "idempotency_key": refund.idempotency_key,
+                                "attempt_number": attempt_no,
+                                "idempotent_replay": is_replay,
+                            },
+                        )
                     return refund
 
                 if resp.status_code == 504:
