@@ -1,0 +1,139 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-refund_desk}
+      POSTGRES_USER: ${POSTGRES_USER:-refund_user}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-change-me-local-dev-password}
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+    networks:
+      - core-internal
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-refund_user} -d ${POSTGRES_DB:-refund_desk}"]
+      interval: 5s
+      timeout: 5s
+      retries: 15
+
+  mongo:
+    image: mongo:7
+    volumes:
+      - mongo_data:/data/db
+    networks:
+      - assistant-internal
+    healthcheck:
+      test: ["CMD", "mongosh", "--quiet", "--eval", "db.adminCommand('ping').ok"]
+      interval: 5s
+      timeout: 5s
+      retries: 15
+
+  legacy-pay:
+    build:
+      context: ./legacy-pay
+    environment:
+      LEGACY_PAY_SERVICE_TOKEN: ${LEGACY_PAY_SERVICE_TOKEN:-dev-legacy-pay-service-token-change-me}
+      LEGACY_PAY_MIN_DELAY_SECONDS: ${LEGACY_PAY_MIN_DELAY_SECONDS:-1.0}
+      LEGACY_PAY_MAX_DELAY_SECONDS: ${LEGACY_PAY_MAX_DELAY_SECONDS:-4.0}
+      LEGACY_PAY_FAILURE_RATE: ${LEGACY_PAY_FAILURE_RATE:-0.20}
+      LEGACY_PAY_DROP_AFTER_PAY_RATE: ${LEGACY_PAY_DROP_AFTER_PAY_RATE:-0.15}
+      LEGACY_PAY_DROP_DELAY_SECONDS: ${LEGACY_PAY_DROP_DELAY_SECONDS:-8.0}
+      LEGACY_PAY_DB_PATH: /data/legacy_pay_ledger.db
+    volumes:
+      - legacy_pay_data:/data
+    networks:
+      - payments-internal
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8002/health')"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  assistant:
+    build:
+      context: ./assistant
+    environment:
+      MONGO_URI: ${MONGO_URI:-mongodb://mongo:27017}
+      MONGO_DB: ${MONGO_DB:-refund_assistant}
+      LLM_PROVIDER: ${LLM_PROVIDER:-fake}
+      LLM_MODEL: ${LLM_MODEL:-fake-multilingual-v1}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      OPENAI_BASE_URL: ${OPENAI_BASE_URL:-https://api.openai.com/v1}
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      ASSISTANT_SERVICE_TOKEN: ${ASSISTANT_SERVICE_TOKEN:-dev-assistant-service-token-change-me}
+      SIMULATE_BROKEN_JSON: ${SIMULATE_BROKEN_JSON:-false}
+    depends_on:
+      mongo:
+        condition: service_healthy
+    networks:
+      - assistant-internal
+      - app-net
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8001/health')"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  core:
+    build:
+      context: ./core
+    environment:
+      DJANGO_SECRET_KEY: ${DJANGO_SECRET_KEY:-dev-local-secret-key-change-in-production}
+      DJANGO_DEBUG: ${DJANGO_DEBUG:-false}
+      DJANGO_ALLOWED_HOSTS: ${DJANGO_ALLOWED_HOSTS:-localhost,127.0.0.1,core,web}
+      POSTGRES_DB: ${POSTGRES_DB:-refund_desk}
+      POSTGRES_USER: ${POSTGRES_USER:-refund_user}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-change-me-local-dev-password}
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: 5432
+      DUAL_APPROVAL_THRESHOLD_EGP: ${DUAL_APPROVAL_THRESHOLD_EGP:-5000.00}
+      ASSISTANT_URL: http://assistant:8001
+      ASSISTANT_TIMEOUT_SECONDS: ${ASSISTANT_TIMEOUT_SECONDS:-6.0}
+      ASSISTANT_SERVICE_TOKEN: ${ASSISTANT_SERVICE_TOKEN:-dev-assistant-service-token-change-me}
+      LEGACY_PAY_URL: http://legacy-pay:8002
+      LEGACY_PAY_TIMEOUT_SECONDS: ${LEGACY_PAY_TIMEOUT_SECONDS:-4.5}
+      LEGACY_PAY_MAX_RETRIES: ${LEGACY_PAY_MAX_RETRIES:-3}
+      LEGACY_PAY_BACKOFF_BASE_SECONDS: ${LEGACY_PAY_BACKOFF_BASE_SECONDS:-0.5}
+      LEGACY_PAY_SERVICE_TOKEN: ${LEGACY_PAY_SERVICE_TOKEN:-dev-legacy-pay-service-token-change-me}
+    ports:
+      - "8000:8000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      legacy-pay:
+        condition: service_healthy
+      assistant:
+        condition: service_healthy
+    networks:
+      - core-internal
+      - payments-internal
+      - app-net
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/health/')"]
+      interval: 5s
+      timeout: 5s
+      retries: 15
+
+  web:
+    build:
+      context: ./web
+    ports:
+      - "3000:80"
+    depends_on:
+      core:
+        condition: service_healthy
+    networks:
+      - app-net
+
+networks:
+  core-internal:
+    internal: true
+  assistant-internal:
+    internal: true
+  payments-internal:
+    internal: true
+  app-net:
+
+volumes:
+  pg_data:
+  mongo_data:
+  legacy_pay_data:

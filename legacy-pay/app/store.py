@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import os
 import sqlite3
+import tempfile
 import threading
 import uuid
 from dataclasses import dataclass
@@ -28,7 +29,8 @@ class LedgerRecord:
 
 class PayoutLedger:
     def __init__(self, db_path: str | None = None) -> None:
-        self.db_path = db_path or os.getenv("LEGACY_PAY_DB_PATH", "/tmp/legacy_pay_ledger.db")
+        default_path = os.path.join(tempfile.gettempdir(), "legacy_pay_ledger.db")
+        self.db_path = db_path or os.getenv("LEGACY_PAY_DB_PATH", default_path)
         self._lock = threading.Lock()
         self._init_db()
 
